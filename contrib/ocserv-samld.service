@@ -1,0 +1,72 @@
+# Example unit for ocserv-samld. ocserv's authenticating process runs as root
+# and connects to the main socket (0600); the seal socket, if configured, is
+# 0660 for the group ocserv's workers run as. Adjust Group= to that group.
+[Unit]
+Description=SAML 2.0 service provider for ocserv (ocserv-samld)
+Before=ocserv.service
+ConditionPathExists=/etc/ocserv-samld/config.toml
+
+[Service]
+Type=simple
+User=ocserv-samld
+# The sockets take the process group: the seal socket comes out 0660
+# ocserv-samld:ocserv. The main socket is 0600 whatever the group.
+Group=ocserv
+# The config and the IdP certificates are root:ocserv-samld 0640.
+SupplementaryGroups=ocserv-samld
+# The daemon is not root, so it binds inside a directory of its own; both
+# socket paths in config.toml must be in /run/ocserv-samld/.
+RuntimeDirectory=ocserv-samld
+RuntimeDirectoryMode=0710
+UMask=0117
+ExecStart=/usr/local/sbin/ocserv-samld --config /etc/ocserv-samld/config.toml
+Restart=on-failure
+RestartSec=2
+
+# Sandbox: everything at its most restrictive, except the network, which the
+# optional shared replay cache needs (a MySQL/MariaDB connection by IP).
+# Without [shared_replay], set PrivateNetwork=yes and
+# RestrictAddressFamilies=AF_UNIX. With it, confine the egress to the
+# database, e.g. with nftables: meta skuid ocserv-samld.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+KeyringMode=private
+RemoveIPC=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+PrivateMounts=yes
+PrivateIPC=yes
+PrivateNetwork=no
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @privileged @raw-io @reboot @resources @swap
+SystemCallFilter=~memfd_create
+# A parser bomb that slipped past the daemon's own bounds hits these, not the
+# host. TasksMax stays above max_connections (default 64), so the daemon's own
+# limit is the one that refuses a connection, with a reply.
+MemoryMax=128M
+TasksMax=80
+LimitNOFILE=256
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

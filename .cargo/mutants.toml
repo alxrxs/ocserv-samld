@@ -1,0 +1,21 @@
+# cargo-mutants configuration.
+#
+# The `#[cfg(kani)] mod proofs` harnesses in src/time.rs are proof code, not
+# daemon code: `cargo test` never compiles them, so every mutant inside them is
+# structurally uncatchable and lands in `missed.txt` as noise. One run produced
+# 48 such entries against 8 real survivors, which is enough to bury the signal.
+# They are verified by `cargo kani`, which is a different tool with a different
+# oracle.
+exclude_re = ["proofs::"]
+
+# The security-critical surface. Everything reachable from an unauthenticated
+# peer is here; server.rs, replay.rs, shared_replay.rs, ecies.rs and config.rs
+# are reached only after the signature check or only at startup, and are covered
+# by their own integration tests rather than by mutation.
+examine_globs = [
+    "src/saml/**.rs",
+    "src/validate.rs",
+    "src/time.rs",
+    "src/b64.rs",
+    "src/proto.rs",
+]

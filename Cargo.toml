@@ -1,0 +1,87 @@
+[package]
+name = "ocserv-samld"
+version = "1.0.0"
+edition = "2021"
+# Built with AlmaLinux 10's rust 1.92; the floor is set lower so the crate also
+# builds on a stable-1 toolchain if one is ever handed to it.
+rust-version = "1.85"
+license = "GPL-2.0-or-later"
+description = "SAML2 assertion validator for ocserv, spoken over a unix socket"
+publish = false
+
+# Every crate here is supply chain on a pre-authentication network daemon, so
+# each one has to earn its place. No async runtime, no date library, no SAML
+# library, no logging framework.
+#
+# `mysql` is the exception and it is a large one: seven direct dependencies, but
+# ~120 lockfile entries once its tree is counted (many are windows/wasm-gated and
+# never build here). It was taken deliberately, for the cluster-wide replay cache
+# — see shared_replay.rs. Two things bound what it is exposed to: it is reached
+# only *after* the signature has been verified, and the only attacker-influenced
+# value that reaches it is the assertion ID, already capped at 256 bytes and
+# passed as a bound parameter. Its own untrusted input is the reply of an
+# internal database the operator runs.
+[dependencies]
+# Base64 of the raw SAMLResponse form field. Zero transitive dependencies, and
+# far better fuzzed than a hand-rolled decoder over attacker input would be.
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+
+# All cryptography: SHA-2, RSA/ECDSA verification, X.509 parsing. Binds the
+# distribution's OpenSSL 3 dynamically rather than bundling a Rust stack, so the
+# primitives are the ones the host's own updates already patch, as for
+# everything else on it. `unsafe` lives behind this boundary, not in ours.
+openssl = "0.10"
+
+# XML pull parser. Chosen because it has no DTD support to disable: it cannot
+# declare or expand an entity, and it surfaces DOCTYPE and every general
+# reference as an event this crate refuses. Only `memchr` comes with it.
+quick-xml = { version = "0.41", default-features = false }
+
+# DEFLATE for the HTTP-Redirect binding of the AuthnRequest that `start`
+# builds. Already in the tree through `mysql`, with the same zlib backend that
+# build.sh asserts is linked dynamically; naming it adds no crate.
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+
+# The JSON of PROTOCOL.md. Untrusted input, so a well-fuzzed parser matters more
+# than the two build-time proc-macro crates `derive` costs.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The TOML of PROTOCOL.md. Parsed once at startup from a root-owned file and
+# never from the network; a correct parser is worth more than the four
+# parse-only crates it brings, because silently mis-reading which certificate
+# authenticates the VPN is a worse failure than any of them.
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+
+# The cluster-wide replay cache, over TLS: `native-tls` is OpenSSL here, which
+# the daemon links already, and it verifies the VIP's certificate against the
+# system trust. `minimal` keeps everything else out. It does NOT drop zlib --
+# `flate2` is an unconditional dependency of this crate and no feature removes
+# it, so the daemon links libz whatever we ask for. That is why build.sh installs
+# zlib-ng-compat-devel and then asserts the binary links libz *dynamically*:
+# without the header package `libz-sys` silently compiles its vendored copy in,
+# which both breaks reproducibility and freezes zlib out of host patching. The
+# synchronous client, not mysql_async, because the daemon is thread-per-
+# connection and an async runtime would be a far larger dependency than the
+# driver.
+mysql = { version = "26", default-features = false, features = ["minimal", "native-tls"] }
+
+[profile.release]
+# Deliberate, not the default restated: each connection is its own thread, so a
+# panic on the request path drops that one connection and the ocserv shim reads
+# the closed socket as an authentication failure. `abort` would turn a single
+# malformed request into a service outage.
+panic = "unwind"
+
+# On in release builds, where the default is silent two's-complement wrapping.
+# Every arithmetic operand on the request path is either bounded by an input cap
+# or an audited i64 timestamp, so this costs nothing today; what it buys is that
+# a future overflow becomes one dropped connection — which the shim reads as an
+# authentication failure — instead of a silently wrong number in a security
+# decision.
+overflow-checks = true
+
+[lints.rust]
+# `kani` is set by the bounded model checker (`cargo kani`), which is not a
+# cargo feature, so cargo cannot infer it from the manifest.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

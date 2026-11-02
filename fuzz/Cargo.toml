@@ -1,0 +1,43 @@
+[package]
+name = "ocserv-samld-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# Only to feed the target: the daemon's own decoder is what is under test, and
+# its module is private, so the harness needs an encoder of its own.
+base64 = "0.22"
+# The IdP signing key the validator is built with.
+openssl = "0.10"
+# The daemon's config is TOML, and the fuzz harness builds one.
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+
+[dependencies.ocserv-samld]
+path = ".."
+
+# `validate_response` is deliberately the deep target: it is the *whole*
+# attacker-reachable path behind one call -- base64, the XML reader, exclusive
+# canonicalisation, digest and signature verification, then every window,
+# audience and replay check. Fuzzing the pieces separately would miss the
+# interactions between them, which is where this daemon's risk actually is.
+[[bin]]
+name = "validate_response"
+path = "fuzz_targets/validate_response.rs"
+test = false
+doc = false
+bench = false
+
+# The one hand-written parser with its own grammar, reached from four different
+# attributes of a signed assertion. Cheap to fuzz and pure, so it gets its own
+# target rather than relying on the deep one to reach it.
+[[bin]]
+name = "parse_xsd_datetime"
+path = "fuzz_targets/parse_xsd_datetime.rs"
+test = false
+doc = false
+bench = false
