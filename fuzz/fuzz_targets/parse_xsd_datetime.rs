@@ -21,11 +21,13 @@ fuzz_target!(|data: &[u8]| {
         //
         // Bounded by the formatter's own domain: `xs:dateTime` years here are
         // four digits, and a UTC offset can carry `9999-12-31T23:59:59-14:00`
-        // over into year 10000, which the grammar cannot name on the way back.
-        // `time.rs` pins that boundary as a unit test; it is not a round trip
-        // this can require.
+        // over into year 10000, or `0000-01-01T00:00:00+14:00` back before
+        // year 0000, neither of which the grammar can name on the way back.
+        // `time.rs` pins both boundaries as unit tests; they are not round
+        // trips this can require.
+        const YEAR_0000: i64 = -62_167_219_200;
         const YEAR_10000: i64 = 253_402_300_800;
-        if t < YEAR_10000 {
+        if (YEAR_0000..YEAR_10000).contains(&t) {
             assert_eq!(
                 parse_xsd_datetime(&format_xsd_datetime(t)),
                 Some(t),

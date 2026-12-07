@@ -507,4 +507,22 @@ mod tests {
             Some(last_representable)
         );
     }
+
+    #[test]
+    fn the_first_instant_the_grammar_can_name_is_the_start_of_year_0000() {
+        // The same asymmetry at the other end: a positive offset on the first
+        // day of year 0000 reaches back into year -1, which the formatter
+        // writes with a sign the grammar does not accept. Found by fuzzing the
+        // round trip; it bounds nothing in `validate.rs` either.
+        let earliest = parse_xsd_datetime("0000-01-01T00:10:00+14:00").expect("parses");
+        assert_eq!(earliest, -62_167_219_200 + 600 - 50_400);
+        assert_eq!(format_xsd_datetime(earliest), "-001-12-31T10:10:00Z");
+        assert_eq!(parse_xsd_datetime(&format_xsd_datetime(earliest)), None);
+        let first_representable = parse_xsd_datetime("0000-01-01T00:00:00Z").expect("parses");
+        assert_eq!(first_representable, -62_167_219_200);
+        assert_eq!(
+            parse_xsd_datetime(&format_xsd_datetime(first_representable)),
+            Some(first_representable)
+        );
+    }
 }
