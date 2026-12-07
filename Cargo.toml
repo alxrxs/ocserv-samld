@@ -2,8 +2,8 @@
 name = "ocserv-samld"
 version = "1.0.0"
 edition = "2021"
-# Built with AlmaLinux 10's rust 1.92; the floor is set lower so the crate also
-# builds on a stable-1 toolchain if one is ever handed to it.
+# Built with a pinned stable toolchain; the floor is set lower so the crate
+# also builds on an older one.
 rust-version = "1.85"
 license = "GPL-2.0-or-later"
 description = "SAML2 assertion validator for ocserv, spoken over a unix socket"
@@ -13,14 +13,14 @@ publish = false
 # each one has to earn its place. No async runtime, no date library, no SAML
 # library, no logging framework.
 #
-# `mysql` is the exception and it is a large one: seven direct dependencies, but
-# ~120 lockfile entries once its tree is counted (many are windows/wasm-gated and
-# never build here). It was taken deliberately, for the cluster-wide replay cache
-# — see shared_replay.rs. Two things bound what it is exposed to: it is reached
-# only *after* the signature has been verified, and the only attacker-influenced
-# value that reaches it is the assertion ID, already capped at 256 bytes and
-# passed as a bound parameter. Its own untrusted input is the reply of an
-# internal database the operator runs.
+# `mysql` is the exception and it is a large one: sixteen direct dependencies
+# with the features below, and most of the lockfile once its tree is counted
+# (many entries are windows/wasm-gated and never build here). It was taken
+# deliberately, for the cluster-wide replay cache — see shared_replay.rs. Two
+# things bound what it is exposed to: it is reached only *after* the signature
+# has been verified, and the only attacker-influenced value that reaches it is
+# the assertion ID, already capped at 256 bytes and passed as a bound parameter.
+# Its own untrusted input is the reply of an internal database the operator runs.
 [dependencies]
 # Base64 of the raw SAMLResponse form field. Zero transitive dependencies, and
 # far better fuzzed than a hand-rolled decoder over attacker input would be.
@@ -39,7 +39,7 @@ quick-xml = { version = "0.41", default-features = false }
 
 # DEFLATE for the HTTP-Redirect binding of the AuthnRequest that `start`
 # builds. Already in the tree through `mysql`, with the same zlib backend that
-# build.sh asserts is linked dynamically; naming it adds no crate.
+# the build links dynamically (see `mysql` below); naming it adds no crate.
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 
 # The JSON of PROTOCOL.md. Untrusted input, so a well-fuzzed parser matters more
@@ -57,16 +57,21 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 # the daemon links already, and it verifies the VIP's certificate against the
 # system trust. `minimal` keeps everything else out. It does NOT drop zlib --
 # `flate2` is an unconditional dependency of this crate and no feature removes
-# it, so the daemon links libz whatever we ask for. That is why build.sh installs
-# zlib-ng-compat-devel and then asserts the binary links libz *dynamically*:
+# it, so the daemon links libz whatever we ask for. That is why a build should
+# have the zlib development headers installed and check that the binary links
+# libz *dynamically*:
 # without the header package `libz-sys` silently compiles its vendored copy in,
 # which both breaks reproducibility and freezes zlib out of host patching. The
 # synchronous client, not mysql_async, because the daemon is thread-per-
 # connection and an async runtime would be a far larger dependency than the
 # driver.
-mysql = { version = "26", default-features = false, features = ["minimal", "native-tls"] }
+mysql = { version = "28", default-features = false, features = ["minimal", "native-tls"] }
 
 [profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
 # Deliberate, not the default restated: each connection is its own thread, so a
 # panic on the request path drops that one connection and the ocserv shim reads
 # the closed socket as an authentication failure. `abort` would turn a single
