@@ -6,14 +6,13 @@ use crate::error::Reject;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const OP_VALIDATE: &str = "validate";
-pub const OP_SEAL_TOKEN: &str = "seal_sso_token";
 pub const OP_START: &str = "start";
 pub const OP_LOGOUT: &str = "logout";
 
-/// One wire type for both operations: `op` selects which fields carry meaning,
+/// One wire type for every operation: `op` selects which fields carry meaning,
 /// and `deny_unknown_fields` still rejects anything outside the union. Keeping
-/// it single means the shim builds one request shape and the framing, caps and
-/// timeouts stay exactly as PROTOCOL.md already specifies them.
+/// it single means the client builds one request shape and the framing, caps
+/// and timeouts stay exactly as PROTOCOL.md specifies them.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -29,12 +28,6 @@ pub struct Request {
     /// `start` only: the caller's state, echoed back by the IdP on the ACS post.
     #[serde(default)]
     pub relay_state: Option<String>,
-    /// `seal_sso_token` only: the token to seal, and the client's P-256 public
-    /// key (base64 SPKI DER) as sent in its X-AnyConnect-STRAP-DH-Pubkey header.
-    #[serde(default)]
-    pub token: Option<String>,
-    #[serde(default)]
-    pub client_key: Option<String>,
     /// `logout` only: the hint `validate` returned for the session.
     #[serde(default)]
     pub logout_hint: Option<String>,
@@ -95,38 +88,6 @@ impl Reply {
     }
 }
 
-/// The `seal_sso_token` reply. A separate shape rather than more optional keys
-/// on `Reply`: the shim recognises each one strictly, and a reply that could be
-/// read as either operation's is exactly what strictness is meant to prevent.
-#[derive(Debug, Serialize)]
-pub struct SealReply {
-    pub v: u32,
-    pub ok: bool,
-    /// base64 of the sealed blob, ready to splice into the /api/sso/ URL.
-    pub blob: Option<String>,
-    pub error: Option<&'static str>,
-}
-
-impl SealReply {
-    pub fn ok(blob: String) -> Self {
-        Self {
-            v: PROTOCOL_VERSION,
-            ok: true,
-            blob: Some(blob),
-            error: None,
-        }
-    }
-
-    pub fn failed(reason: &'static str) -> Self {
-        Self {
-            v: PROTOCOL_VERSION,
-            ok: false,
-            blob: None,
-            error: Some(reason),
-        }
-    }
-}
-
 impl Request {
     /// Whether exactly the fields of this request's operation are present. A
     /// field of another operation is refused rather than ignored, so a caller
@@ -136,16 +97,6 @@ impl Request {
         match self.op.as_str() {
             OP_VALIDATE => {
                 has(&self.saml_response)
-                    && !has(&self.token)
-                    && !has(&self.client_key)
-                    && !has(&self.relay_state)
-                    && !has(&self.logout_hint)
-            }
-            OP_SEAL_TOKEN => {
-                has(&self.token)
-                    && has(&self.client_key)
-                    && !has(&self.saml_response)
-                    && !has(&self.in_response_to)
                     && !has(&self.relay_state)
                     && !has(&self.logout_hint)
             }
@@ -153,8 +104,6 @@ impl Request {
                 has(&self.relay_state)
                     && !has(&self.saml_response)
                     && !has(&self.in_response_to)
-                    && !has(&self.token)
-                    && !has(&self.client_key)
                     && !has(&self.logout_hint)
             }
             OP_LOGOUT => {
@@ -162,8 +111,6 @@ impl Request {
                     && !has(&self.saml_response)
                     && !has(&self.in_response_to)
                     && !has(&self.relay_state)
-                    && !has(&self.token)
-                    && !has(&self.client_key)
             }
             _ => false,
         }
@@ -261,6 +208,11 @@ mod tests {
             r#"{"v":1,"op":"validate","saml_response":"eA==","extra":1}"#
         )
         .is_err());
+        // A key given twice is refused, so a request can never be read two ways.
+        assert!(serde_json::from_str::<Request>(
+            r#"{"v":1,"op":"validate","saml_response":"eA==","saml_response":"eQ=="}"#
+        )
+        .is_err());
         // A validate with no assertion parses but is refused by the dispatcher,
         // which is where the per-op required fields are enforced.
         let r: Request = serde_json::from_str(r#"{"v":1,"op":"validate"}"#).unwrap();
@@ -290,8 +242,8 @@ mod tests {
             r#"{"v":1,"op":"start","relay_state":"a","saml_response":"eA=="}"#,
             r#"{"v":1,"op":"start","relay_state":"a","in_response_to":"_x"}"#,
             r#"{"v":1,"op":"validate","saml_response":"eA==","relay_state":"a"}"#,
-            r#"{"v":1,"op":"validate","saml_response":"eA==","token":"t"}"#,
-            r#"{"v":1,"op":"seal_sso_token","token":"t","client_key":"k","in_response_to":"_x"}"#,
+            r#"{"v":1,"op":"validate","saml_response":"eA==","logout_hint":"a"}"#,
+            r#"{"v":1,"op":"logout","logout_hint":"a","in_response_to":"_x"}"#,
             r#"{"v":1,"op":"other","relay_state":"a"}"#,
         ] {
             let r: Request = serde_json::from_str(json).unwrap();
@@ -302,24 +254,5 @@ mod tests {
         )
         .unwrap();
         assert!(r.fields_match_op());
-    }
-
-    #[test]
-    fn seal_requests_and_replies_match_the_documented_shape() {
-        let r: Request = serde_json::from_str(
-            r#"{"v":1,"op":"seal_sso_token","token":"abc123","client_key":"MFkw","client_ip":"203.0.113.7"}"#,
-        )
-        .unwrap();
-        assert_eq!(r.op, OP_SEAL_TOKEN);
-        assert_eq!(r.token.as_deref(), Some("abc123"));
-        assert_eq!(r.client_key.as_deref(), Some("MFkw"));
-        assert_eq!(
-            serde_json::to_string(&SealReply::ok("AAE=".into())).unwrap(),
-            r#"{"v":1,"ok":true,"blob":"AAE=","error":null}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&SealReply::failed("bad_client_key")).unwrap(),
-            r#"{"v":1,"ok":false,"blob":null,"error":"bad_client_key"}"#
-        );
     }
 }

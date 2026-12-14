@@ -27,8 +27,6 @@ pub enum Reject {
     /// The response or its bearer confirmation answers a request other than
     /// the one the caller is waiting for.
     RequestMismatch,
-    /// The operation is not served on the socket it was asked on.
-    Forbidden,
     Internal,
 }
 
@@ -49,7 +47,6 @@ impl Reject {
             Self::Replayed => "replayed",
             Self::SubjectMissing => "subject_missing",
             Self::RequestMismatch => "request_mismatch",
-            Self::Forbidden => "forbidden",
             Self::Internal => "internal",
         }
     }

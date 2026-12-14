@@ -466,7 +466,7 @@ fn a_username_outside_the_allowlist_is_refused() {
         "../../etc/passwd",
         // Inside the character allowlist but rejected on position: each of these
         // is a path primitive once it is used to build <dir>/<username>, and the
-        // ocserv shim refuses them too -- returning one here would be a 401 with
+        // ocserv refuses them too -- returning one here would be a 401 with
         // no diagnostic on either side.
         "..",
         ".",
@@ -474,7 +474,7 @@ fn a_username_outside_the_allowlist_is_refused() {
         "-rf",
         "a..b",
         // 64 bytes: ocserv's MAX_USERNAME_SIZE counts the NUL, so this is one
-        // too many and the shim would discard the whole reply.
+        // too many and ocserv would discard the whole reply.
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     ] {
         let fixture = Fixture::valid().with_name_id(name);

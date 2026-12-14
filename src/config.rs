@@ -49,12 +49,6 @@ pub struct Config {
     #[serde(default = "default_socket_path")]
     pub socket_path: PathBuf,
 
-    /// A second socket, serving only `seal_sso_token`, for a client whose
-    /// internet-facing process seals the token itself. Unset, there is only
-    /// the main socket, which no such process can reach.
-    #[serde(default)]
-    pub seal_socket_path: Option<PathBuf>,
-
     /// Our SP entityID; must appear in every `AudienceRestriction`.
     pub sp_entity_id: String,
     /// Our ACS URL; compared against `Response/@Destination` and the bearer
@@ -120,8 +114,7 @@ pub struct Config {
     #[serde(default = "default_max_assertion_lifetime")]
     pub max_assertion_lifetime_secs: u64,
 
-    /// Cluster-wide replay cache. Absent means the daemon behaves exactly as it
-    /// did before the table existed: the in-process cache alone.
+    /// Cluster-wide replay cache. Absent means the in-process cache alone.
     #[serde(default)]
     pub shared_replay: Option<SharedReplayConfig>,
 }
@@ -262,11 +255,6 @@ impl Config {
         }
         if self.acs_url.trim().is_empty() {
             return Err(ConfigError::Invalid("acs_url is empty".into()));
-        }
-        if self.seal_socket_path.as_ref() == Some(&self.socket_path) {
-            return Err(ConfigError::Invalid(
-                "seal_socket_path must differ from socket_path".into(),
-            ));
         }
         // The URLs built on these reach ocserv in a JSON reply it reads
         // without escapes, and go into an XML document there, so nothing but
@@ -538,8 +526,8 @@ mod tests {
     fn every_resource_knob_is_bounded_on_both_sides() {
         // Each of these sizes a runtime resource an unauthenticated peer can
         // consume, so none may be zero and none may be unbounded. A
-        // `read_timeout_secs` of u64::MAX is also the one value that used to
-        // overflow the server's `Instant + Duration` deadline.
+        // `read_timeout_secs` of u64::MAX would also overflow the server's
+        // `Instant + Duration` deadline were it not clamped.
         for (name, bad) in [
             (
                 "read_timeout_secs",

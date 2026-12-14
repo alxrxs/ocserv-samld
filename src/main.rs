@@ -2,9 +2,8 @@
 //!
 //!   ocserv-samld [--config /etc/ocserv-samld/config.toml] [--check-config]
 //!
-//! Under systemd, with `User=ocserv-samld` and `Group=ocserv`: the main socket
-//! is `0600`, reachable by the root ocserv process alone, and the optional seal
-//! socket `ocserv-samld:ocserv 0660`. See `../README.md` for the unit and the
+//! Under systemd, as `User=ocserv-samld`: the socket is `0600`, reachable by
+//! the root ocserv process alone. See `../README.md` for the unit and the
 //! sandbox settings.
 
 use std::path::PathBuf;
@@ -68,15 +67,9 @@ fn run() -> Result<(), String> {
     let timeout = Duration::from_secs(validator.config().read_timeout_secs);
     let max_connections = validator.config().max_connections;
 
-    let mut server = Server::bind(&socket_path, timeout, max_connections)
+    let server = Server::bind(&socket_path, timeout, max_connections)
         .map_err(|e| format!("bind {}: {e}", socket_path.display()))?;
     eprintln!("listening on {}", socket_path.display());
-    if let Some(seal_path) = validator.config().seal_socket_path.clone() {
-        server = server
-            .bind_seal(&seal_path)
-            .map_err(|e| format!("bind {}: {e}", seal_path.display()))?;
-        eprintln!("sealing tokens only on {}", seal_path.display());
-    }
 
     server
         .serve(Arc::new(validator))

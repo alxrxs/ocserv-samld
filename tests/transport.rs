@@ -70,21 +70,6 @@ fn socket_path() -> PathBuf {
     ))
 }
 
-/// A daemon with both sockets; returns (main, seal).
-fn start_with_seal_socket() -> (PathBuf, PathBuf) {
-    let (main, seal) = (socket_path(), socket_path());
-    let server = Server::bind(&main, Duration::from_secs(5), 8)
-        .expect("bind")
-        .bind_seal(&seal)
-        .expect("bind seal");
-    let validator =
-        validator_with(config_toml(r#"idp_sso_url = "https://idp.example.com/sso""#));
-    std::thread::spawn(move || {
-        let _ = server.serve(Arc::new(validator));
-    });
-    (main, seal)
-}
-
 fn send_frame(path: &Path, body: &[u8]) -> Option<String> {
     let mut stream = UnixStream::connect(path).expect("connect");
     stream
@@ -389,57 +374,23 @@ fn a_logout_is_refused_in_its_own_shape() {
 }
 
 #[test]
-fn the_main_socket_is_owner_only_and_the_seal_socket_group_too() {
+fn the_socket_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;
-    let (main, seal) = start_with_seal_socket();
-    let mode = |p: &PathBuf| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
-    assert_eq!(mode(&main), 0o600, "the main socket must be 0600");
-    assert_eq!(mode(&seal), 0o660, "the seal socket must be 0660");
-}
-
-#[test]
-fn the_seal_socket_serves_sealing_and_nothing_else() {
-    let (main, seal) = start_with_seal_socket();
-    let saml_response = b64(&Fixture::valid().signed_response_xml(Idp::good()));
-
-    // Refused in each operation's own shape, without spending the assertion.
-    assert_eq!(
-        send_frame(&seal, &request(&saml_response, "203.0.113.7")).as_deref(),
-        Some(r#"{"v":1,"ok":false,"username":null,"error":"forbidden"}"#)
-    );
-    assert_eq!(
-        send_frame(&seal, br#"{"v":1,"op":"start","relay_state":"00ab"}"#).as_deref(),
-        Some(r#"{"v":1,"ok":false,"url":null,"request_id":null,"error":"forbidden"}"#)
-    );
-    assert_eq!(
-        send_frame(&seal, br#"{"v":1,"op":"logout","logout_hint":"YQ.Zg...cw"}"#).as_deref(),
-        Some(r#"{"v":1,"ok":false,"url":null,"error":"forbidden"}"#)
-    );
-    // Sealing is served: a bad key is refused for what it is.
-    assert_eq!(
-        send_frame(&seal, br#"{"v":1,"op":"seal_sso_token","token":"abc","client_key":"AA"}"#)
-            .as_deref(),
-        Some(r#"{"v":1,"ok":false,"blob":null,"error":"bad_client_key"}"#)
-    );
-    // The assertion refused on the seal socket is still good on the main one.
-    assert_eq!(
-        send_frame(&main, &request(&saml_response, "203.0.113.7")).as_deref(),
-        Some(r#"{"v":1,"ok":true,"username":"alice@example.com","error":null}"#)
-    );
+    let path = start(Duration::from_secs(5));
+    let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the socket must be 0600");
 }
 
 #[test]
 fn a_request_whose_op_can_be_read_is_answered_in_that_ops_shape() {
-    let (main, _) = start_with_seal_socket();
-    let start_malformed = r#"{"v":1,"ok":false,"url":null,"request_id":null,"error":"malformed"}"#;
+    let path = start(Duration::from_secs(5));
     assert_eq!(
-        send_frame(&main, br#"{"v":2,"op":"start","relay_state":"00ab"}"#).as_deref(),
-        Some(start_malformed)
+        send_frame(&path, br#"{"v":2,"op":"start","relay_state":"00ab"}"#).as_deref(),
+        Some(r#"{"v":1,"ok":false,"url":null,"request_id":null,"error":"malformed"}"#)
     );
     assert_eq!(
-        send_frame(&main, br#"{"v":2,"op":"seal_sso_token","token":"a","client_key":"AA"}"#)
-            .as_deref(),
-        Some(r#"{"v":1,"ok":false,"blob":null,"error":"malformed"}"#)
+        send_frame(&path, br#"{"v":2,"op":"logout","logout_hint":"YQ.Zg...cw"}"#).as_deref(),
+        Some(r#"{"v":1,"ok":false,"url":null,"error":"malformed"}"#)
     );
 }
 
@@ -588,16 +539,12 @@ fn connections_beyond_the_limit_are_closed_and_the_slots_come_back() {
     );
 }
 
-/// The shipped systemd unit sets `UMask=0117` so the published socket lands
-/// 0660 for the `ocserv` group. A `DirBuilder::mode()` is masked by that, which
-/// turns the daemon's private staging directory into 0600 — no execute bit, so
-/// nothing can be bound inside it and the daemon dies with EACCES before it
-/// ever listens. That is not a theoretical mode nit: it stopped the daemon
-/// starting under its own unit on a real gateway, while starting fine by hand
-/// under the default 0022. Run the real binary under the unit's umask.
-// Linux-only: the check reads /proc/self/status, which macOS does not have. The
-// test is worth keeping verbatim — it is what caught the daemon failing to start
-// under its own unit on a real gateway — and it runs wherever the daemon runs.
+/// The shipped systemd unit sets `UMask=0117`. A `DirBuilder::mode()` is masked
+/// by that, which would turn the daemon's private staging directory into 0600 —
+/// no execute bit, so nothing can be bound inside it and the daemon dies with
+/// EACCES before it listens, while starting fine by hand under the default
+/// 0022. Run the real binary under the unit's umask.
+// Linux-only: the check reads /proc/self/status, which macOS does not have.
 #[test]
 #[cfg(target_os = "linux")]
 fn the_daemon_starts_under_the_units_umask() {
@@ -608,7 +555,6 @@ fn the_daemon_starts_under_the_units_umask() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("workdir");
     let sock = dir.join("s.sock");
-    let seal = dir.join("seal.sock");
     let cfg = dir.join("config.toml");
     let cert = dir.join("idp.pem");
     // Any parseable cert: startup must reach bind() before it is ever used.
@@ -616,11 +562,10 @@ fn the_daemon_starts_under_the_units_umask() {
     std::fs::write(
         &cfg,
         format!(
-            "socket_path = \"{}\"\nseal_socket_path = \"{}\"\n\
+            "socket_path = \"{}\"\n\
              sp_entity_id = \"https://sp.example.com/meta\"\n\
              acs_url = \"https://sp.example.com/acs\"\nidp_cert = \"{}\"\n",
             sock.display(),
-            seal.display(),
             cert.display()
         ),
     )
@@ -653,7 +598,7 @@ fn the_daemon_starts_under_the_units_umask() {
 
     let mut listening = false;
     for _ in 0..100 {
-        if sock.exists() && seal.exists() {
+        if sock.exists() {
             listening = true;
             break;
         }
@@ -669,7 +614,7 @@ fn the_daemon_starts_under_the_units_umask() {
 
     assert!(
         listening,
-        "daemon never bound its sockets under UMask=0117 — it cannot start \
+        "daemon never bound its socket under UMask=0117 — it cannot start \
          under its own systemd unit. stderr: {}",
         err.trim()
     );

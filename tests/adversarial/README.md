@@ -8,7 +8,7 @@ A standalone client that speaks the [`PROTOCOL.md`](../../PROTOCOL.md) wire form
 cd tests/adversarial                            # beside PROTOCOL.md
 ./run.py --emit-config                          # throwaway IdP + a matching daemon config
 ocserv-samld --config /var/tmp/ocserv-samld-adversarial/config.toml &
-./run.py --socket /run/ocserv-samld.sock
+./run.py --socket /run/ocserv-samld/ocserv-samld.sock
 ```
 
 `--emit-config` mints a disposable RSA keypair and writes `config.toml` pointing the daemon at it, so the daemon under test trusts the harness's IdP and nothing else. Everything generated lives in `/var/tmp/ocserv-samld-adversarial` — deliberately outside the repo, so no key and no assertion can ever be committed. `--workdir` moves it; `--timeout` changes the per-case socket timeout (default 8s).

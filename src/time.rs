@@ -175,7 +175,7 @@ mod proofs {
     /// that argument instead of sampling it — for **every** 19-byte prefix that
     /// survives the checks, every byte is ASCII, so byte 19 begins a character
     /// and the slice cannot panic. A panic there would drop one connection,
-    /// which the shim reads as an authentication failure: fail-closed, but free
+    /// which ocserv reads as an authentication failure: fail-closed, but free
     /// for an unauthenticated peer to repeat.
     ///
     /// Stated over raw bytes deliberately. The obvious harness — arbitrary bytes

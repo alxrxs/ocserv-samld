@@ -73,7 +73,7 @@ codegen-units = 1
 strip = true
 
 # Deliberate, not the default restated: each connection is its own thread, so a
-# panic on the request path drops that one connection and the ocserv shim reads
+# panic on the request path drops that one connection and ocserv reads
 # the closed socket as an authentication failure. `abort` would turn a single
 # malformed request into a service outage.
 panic = "unwind"
@@ -81,7 +81,7 @@ panic = "unwind"
 # On in release builds, where the default is silent two's-complement wrapping.
 # Every arithmetic operand on the request path is either bounded by an input cap
 # or an audited i64 timestamp, so this costs nothing today; what it buys is that
-# a future overflow becomes one dropped connection — which the shim reads as an
+# a future overflow becomes one dropped connection — which ocserv reads as an
 # authentication failure — instead of a silently wrong number in a security
 # decision.
 overflow-checks = true

@@ -12,13 +12,12 @@ use std::time::{Duration, Instant};
 
 use crate::error::Reject;
 use crate::proto::{
-    LogoutReply, Reply, Request, SealReply, StartReply, OP_LOGOUT, OP_SEAL_TOKEN, OP_START, OP_VALIDATE,
-    PROTOCOL_VERSION,
+    LogoutReply, Reply, Request, StartReply, OP_LOGOUT, OP_START, OP_VALIDATE, PROTOCOL_VERSION,
 };
 use crate::validate::Validator;
 
 /// Hard frame cap, both directions. Not configurable: it is part of the
-/// contract with the ocserv shim.
+/// contract with the client.
 pub const MAX_FRAME: usize = 1024 * 1024;
 
 /// How much of a frame is read at a time, and how much is allocated up front.
@@ -38,38 +37,20 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 /// serving again the moment descriptors free up.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Which operations a socket serves. Authentication is decided by who can
-/// reach the socket: the main one is 0600, so only its owner and root -- the
-/// ocserv process that authenticates -- can connect, while the seal socket is
-/// 0660 for the ocserv group, whose internet-facing workers must never be able
-/// to ask for a verdict or spend an assertion's replay entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    All,
-    SealOnly,
-}
-
-impl Scope {
-    fn mode(self) -> u32 {
-        match self {
-            Self::All => 0o600,
-            Self::SealOnly => 0o660,
-        }
-    }
-
-    fn permits(self, op: &str) -> bool {
-        self == Self::All || op == OP_SEAL_TOKEN
-    }
-}
+/// The socket's mode. Authentication is decided by who can reach it: only its
+/// owner and root -- the ocserv process that authenticates -- can connect, and
+/// ocserv's internet-facing workers must never be able to ask for a verdict or
+/// spend an assertion's replay entry.
+const SOCKET_MODE: u32 = 0o600;
 
 pub struct Server {
-    listeners: Vec<(UnixListener, Scope)>,
+    listener: UnixListener,
     read_timeout: Duration,
     max_connections: usize,
 }
 
 impl Server {
-    /// Bind the main socket at `path`, mode 0600, serving every operation.
+    /// Bind the socket at `path`, mode 0600.
     ///
     /// The socket is bound inside a fresh 0700 directory, chmod'ed there and
     /// then renamed into place. `mkdir` applies its mode atomically and umask
@@ -77,47 +58,26 @@ impl Server {
     /// path, for any instant — with a wider mode than its own.
     pub fn bind(path: &Path, read_timeout: Duration, max_connections: usize) -> io::Result<Self> {
         Ok(Self {
-            listeners: vec![(bind_socket(path, Scope::All)?, Scope::All)],
+            listener: bind_socket(path)?,
             read_timeout: read_timeout.min(MAX_TIMEOUT),
             max_connections: max_connections.max(1),
         })
     }
 
-    /// Also bind a socket at `path` serving only `seal_sso_token`, mode 0660,
-    /// its group the process's own, which the unit sets to `ocserv`.
-    pub fn bind_seal(mut self, path: &Path) -> io::Result<Self> {
-        let listener = bind_socket(path, Scope::SealOnly)?;
-        self.listeners.push((listener, Scope::SealOnly));
-        Ok(self)
-    }
-
-    /// Serve for ever. Only an unrecoverable accept error, on any socket,
-    /// returns. The connection limit is shared by all of them.
+    /// Serve for ever. Only an unrecoverable accept error returns.
     pub fn serve(self, validator: Arc<Validator>) -> io::Result<()> {
         let live = Arc::new(AtomicUsize::new(0));
-        let (done, failed) = std::sync::mpsc::channel();
-        for (listener, scope) in self.listeners {
-            let validator = Arc::clone(&validator);
-            let live = Arc::clone(&live);
-            let done = done.clone();
-            let (timeout, max) = (self.read_timeout, self.max_connections);
-            std::thread::Builder::new()
-                .name("samld-accept".into())
-                .spawn(move || {
-                    let _ = done.send(accept_loop(
-                        &listener, scope, &validator, &live, timeout, max,
-                    ));
-                })?;
-        }
-        drop(done);
-        // Every loop holds a sender, so this only returns once one has failed.
-        failed
-            .recv()
-            .unwrap_or_else(|_| Err(io::Error::other("no socket to serve")))
+        accept_loop(
+            &self.listener,
+            &validator,
+            &live,
+            self.read_timeout,
+            self.max_connections,
+        )
     }
 }
 
-fn bind_socket(path: &Path, scope: Scope) -> io::Result<UnixListener> {
+fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     if let Ok(md) = std::fs::symlink_metadata(path) {
         if !md.file_type().is_socket() {
             return Err(io::Error::new(
@@ -136,7 +96,7 @@ fn bind_socket(path: &Path, scope: Scope) -> io::Result<UnixListener> {
 
     let staging_dir = private_staging_dir(path.parent().unwrap_or(Path::new("")))?;
     let staging = staging_dir.join("s");
-    let bound = bind_staged(&staging, path, scope.mode());
+    let bound = bind_staged(&staging, path, SOCKET_MODE);
     // Cleaned up whether or not the rename happened, so a failed bind leaves
     // nothing behind for the next start to trip over.
     let _ = std::fs::remove_file(&staging);
@@ -146,7 +106,6 @@ fn bind_socket(path: &Path, scope: Scope) -> io::Result<UnixListener> {
 
 fn accept_loop(
     listener: &UnixListener,
-    scope: Scope,
     validator: &Arc<Validator>,
     live: &Arc<AtomicUsize>,
     timeout: Duration,
@@ -173,7 +132,7 @@ fn accept_loop(
 
         let validator = Arc::clone(validator);
         // Thread per connection: a panic anywhere in validation kills only
-        // this connection, and the shim reads a closed socket as an
+        // this connection, and the client reads a closed socket as an
         // authentication failure. That is the fail-closed behaviour we want,
         // which is why the release profile unwinds rather than aborts. The
         // slot is released by `ConnSlot`'s `Drop`, which also runs while
@@ -183,7 +142,7 @@ fn accept_loop(
             .name("samld-conn".into())
             .spawn(move || {
                 let _slot = slot;
-                handle(stream, &validator, timeout, scope);
+                handle(stream, &validator, timeout);
             });
     }
 }
@@ -208,8 +167,8 @@ fn private_staging_dir(parent: &Path) -> io::Result<PathBuf> {
     ));
     // Only reachable if a previous run with this pid died mid-bind.
     let _ = std::fs::remove_dir_all(&dir);
-    // mode() on DirBuilder is masked by the process umask, and the unit sets
-    // UMask=0117 so the published socket lands 0660. 0o700 & !0o117 is 0o600 --
+    // mode() on DirBuilder is masked by the process umask, and the shipped unit
+    // sets UMask=0117. 0o700 & !0o117 is 0o600 --
     // a directory with no execute bit, which cannot be entered, so the bind
     // inside it fails EACCES. Create it, then set the mode explicitly: chmod is
     // not umask-masked. Tightening is not automatically safe.
@@ -267,7 +226,7 @@ fn accept_backoff(e: &io::Error) -> Option<Duration> {
     }
 }
 
-fn handle(stream: UnixStream, validator: &Validator, timeout: Duration, scope: Scope) {
+fn handle(stream: UnixStream, validator: &Validator, timeout: Duration) {
     let started = Instant::now();
     // Absolute, not per-read: a peer that dribbles a byte at a time is dropped
     // at the timeout however many times it manages to make progress.
@@ -295,10 +254,9 @@ fn handle(stream: UnixStream, validator: &Validator, timeout: Duration, scope: S
     }
 
     // Each operation is answered in its own shape, so a reply can never be read
-    // as another operation's: whatever is wrong with a request whose `op` can be
-    // read -- the version, a missing field or one of another operation, a
-    // socket that does not serve it -- is answered in that operation's shape.
-    // Only a request that is not JSON at all gets the `validate` shape.
+    // as another operation's. A request that parses, with an `op` of `start` or
+    // `logout`, gets that shape whatever else is wrong with it; anything that
+    // fails to parse, or names another `op`, gets the `validate` shape.
     let Ok(request) = serde_json::from_slice::<Request>(&body) else {
         let reply = Reply::failed(Reject::Malformed);
         log_verdict(&mut io::stderr(), &reply, "-", started.elapsed());
@@ -308,21 +266,10 @@ fn handle(stream: UnixStream, validator: &Validator, timeout: Duration, scope: S
     };
     let ip = sanitize_ip(request.client_ip.as_deref());
     let well_formed = request.v == PROTOCOL_VERSION && request.fields_match_op();
-    let permitted = scope.permits(&request.op);
 
     match request.op.as_str() {
-        OP_SEAL_TOKEN => {
-            let reply = if well_formed {
-                seal_token(&request)
-            } else {
-                SealReply::failed("malformed")
-            };
-            log_seal(&mut io::stderr(), &reply, &ip, started.elapsed());
-            let _ = write_frame(&stream, &reply, deadline);
-        }
         OP_START => {
             let reply = match request.relay_state.as_deref() {
-                _ if !permitted => StartReply::failed("forbidden"),
                 Some(relay_state) if well_formed => {
                     match crate::authn::start(validator.config(), relay_state) {
                         Ok(start) => StartReply::ok(start.url, start.request_id),
@@ -336,7 +283,6 @@ fn handle(stream: UnixStream, validator: &Validator, timeout: Duration, scope: S
         }
         OP_LOGOUT => {
             let reply = match request.logout_hint.as_deref() {
-                _ if !permitted => LogoutReply::failed("forbidden"),
                 Some(hint) if well_formed => {
                     match crate::logout::logout(validator.config(), hint) {
                         Ok(url) => LogoutReply::ok(url),
@@ -350,7 +296,6 @@ fn handle(stream: UnixStream, validator: &Validator, timeout: Duration, scope: S
         }
         _ => {
             let reply = match request.saml_response.as_deref() {
-                _ if request.op == OP_VALIDATE && !permitted => Reply::failed(Reject::Forbidden),
                 Some(assertion) if well_formed && request.op == OP_VALIDATE => Reply::from_verdict(
                     validator.validate_answer(assertion, request.in_response_to.as_deref()),
                 ),
@@ -361,33 +306,6 @@ fn handle(stream: UnixStream, validator: &Validator, timeout: Duration, scope: S
         }
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
-}
-
-/// Seal a session token to the client's own key for the external-browser flow.
-/// Carries no authentication decision: the token has already been issued by
-/// ocserv, and this only puts it in an envelope that browser cannot read.
-fn seal_token(request: &Request) -> SealReply {
-    let (Some(token), Some(key_b64)) = (request.token.as_deref(), request.client_key.as_deref())
-    else {
-        return SealReply::failed("malformed");
-    };
-    // base64url on the wire: the shim carries this key through a URL and a
-    // cookie, where standard base64's '+' does not survive form-decoding.
-    let normalised: String = key_b64
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            other => other,
-        })
-        .collect();
-    let Ok(der) = crate::b64::decode(&normalised) else {
-        return SealReply::failed("bad_client_key");
-    };
-    match crate::ecies::seal(token, &der, None) {
-        Ok(blob) => SealReply::ok(crate::b64::encode(&blob)),
-        Err(e) => SealReply::failed(e.token()),
-    }
 }
 
 /// Same discipline as log_verdict. The URL and the request ID are not secret,
@@ -409,19 +327,6 @@ fn log_logout(out: &mut impl Write, reply: &LogoutReply, client_ip: &str, elapse
     let _ = writeln!(
         out,
         "op=logout verdict={} error={} client_ip={} elapsed_ms={}",
-        if reply.ok { "ok" } else { "fail" },
-        reply.error.unwrap_or("-"),
-        client_ip,
-        elapsed.as_millis()
-    );
-}
-
-/// Same discipline as log_verdict: verdict, stable token, peer IP, duration.
-/// Never the token being sealed and never the client's key.
-fn log_seal(out: &mut impl Write, reply: &SealReply, client_ip: &str, elapsed: Duration) {
-    let _ = writeln!(
-        out,
-        "op=seal_sso_token verdict={} error={} client_ip={} elapsed_ms={}",
         if reply.ok { "ok" } else { "fail" },
         reply.error.unwrap_or("-"),
         client_ip,
@@ -537,7 +442,7 @@ fn write_frame<R: serde::Serialize>(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reply too large"))?;
     // A peer that vanished mid-write yields EPIPE (the runtime ignores SIGPIPE)
     // or a partial write past the deadline; either way the caller drops the
-    // connection and the shim reads that as an authentication failure.
+    // connection and the client reads that as an authentication failure.
     stream.write_all(&len.to_be_bytes())?;
     stream.write_all(&body)?;
     stream.flush()

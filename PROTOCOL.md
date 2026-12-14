@@ -1,143 +1,260 @@
-# ocserv-samld — interface contract
+# ocserv-samld protocol
 
-**This file is the coordination point between the Rust daemon and the ocserv C shim. Both sides implement exactly this. Do not change it unilaterally.**
+This document specifies the protocol between ocserv-samld and its client, ocserv. ocserv-samld is the SAML 2.0 service provider for ocserv: ocserv's security module (sec-mod) asks it, over a unix socket, to build the `AuthnRequest` that starts a login, to verify the `SAMLResponse` that comes back, and to build the `LogoutRequest` that ends the session at the identity provider (IdP). ocserv itself never parses XML.
 
-## Shape
+The protocol is version 1. It has three operations:
 
-ocserv keeps only the AnyConnect *protocol* in C (it must — Secure Client requires the headend itself to emit the ASA `sso-v2` handshake). Everything security-relevant — XML parsing, signature verification, condition checking, replay defence — lives in `ocserv-samld`, a Rust daemon reached over a unix socket. The C side never parses XML.
+| `op` | Purpose |
+|------|---------|
+| `start` | Build the IdP login URL for an SP-initiated login, and the ID of the request it carries. |
+| `validate` | Verify a `SAMLResponse` and return the user name, and optionally a group and a logout hint. |
+| `logout` | Build the IdP sign-out URL for a session, from the logout hint `validate` returned. |
 
 ## Transport
 
-- `SOCK_STREAM` unix sockets, which decide who may ask for what. Daemon runs **non-root**.
-  - The **main socket** (`socket_path`) serves every operation. It is `0600`, owned by the daemon's user, so only root — the ocserv process that authenticates (sec-mod) — can connect. ocserv's internet-facing workers must never reach it: one that could would be able to ask for verdicts and spend the replay entry of every assertion it carries.
-  - The optional **seal socket** (`seal_socket_path`) serves `seal_sso_token` alone, for a client whose worker seals the token itself. It is `0660`, its group the daemon's process group (`Group=ocserv` under the shipped unit). Any other operation on it is answered `forbidden`, in that operation's shape.
-- The daemon's built-in default is `/run/ocserv-samld.sock`, but **under the shipped systemd unit both sockets must be inside `/run/ocserv-samld/`**: the daemon is non-root and `/run` is `root:root 0755`, so it cannot create a socket directly there — `bind()` is `EACCES`. The unit gives it `RuntimeDirectory=ocserv-samld` (`0710 ocserv-samld:ocserv`) to bind inside, which systemd also tears down on stop so no stale inode survives.
-- One request per connection; daemon closes after replying. No keep-alive, no pipelining.
-- Framing: **4-byte big-endian unsigned length**, then that many bytes of UTF-8 JSON.
-- **Hard cap 1 MiB** per frame on both sides. Over-long frame ⇒ close immediately, no reply.
-- Daemon applies a read timeout (default 5s) and drops slow clients.
+- The daemon listens on a `SOCK_STREAM` unix socket (see [Socket and access](#socket-and-access)).
+- Each connection carries exactly one request and one reply. The daemon closes the connection after replying; there is no keep-alive and no pipelining.
+- A frame is a 4-byte unsigned length in network byte order (big-endian), followed by that many bytes of UTF-8 JSON. Requests and replies use the same framing.
+- The daemon reads exactly the declared number of bytes. Anything sent after the frame is ignored; it is never read as a second request.
 
-## Request
+### Limits and timeouts
 
-Four operations, selected by `op`. All are framed identically and all are subject to every transport rule above. Each operation's own fields are required, and a field belonging to another operation is refused as `malformed`.
+| Limit | Daemon | ocserv |
+|-------|--------|--------|
+| Request frame | At most 1 MiB (1048576 bytes). A larger declared length closes the connection with no reply, before any of the body is read. A zero-length frame is answered `malformed`. | Never sends an empty request or one above 1 MiB. |
+| Reply frame | Never above 1 MiB. In practice a reply is a few KiB at most. | Refuses an empty reply or one above 8 KiB (8192 bytes). |
+| Time | `read_timeout_secs` (default 5, 1–300): one absolute deadline, from when the daemon takes the connection, for reading the request and writing the reply. A peer that has not sent a complete frame by then is disconnected with no reply. | `timeout` (default 5, 1–60): one deadline on a monotonic clock covering connect, send and receive. |
+| Concurrency | `max_connections` (default 64, 1–1024). A connection beyond the limit is closed at once with no reply. | One exchange at a time. |
+
+## Socket and access
+
+The default socket path is `/run/ocserv-samld/ocserv-samld.sock`, on both sides (`socket_path` in the daemon's configuration, `socket=` in ocserv's `saml[...]`).
+
+The daemon refuses to run as root. Because an unprivileged process cannot create a socket directly in `/run`, the socket lives in a directory the daemon's account owns; the example systemd unit creates `/run/ocserv-samld` with `RuntimeDirectory=ocserv-samld`. At startup an existing socket at the path is replaced, and any other kind of file there is a fatal error.
+
+The socket has mode `0600` and is owned by the daemon's account, so only that account and root can connect. The daemon binds it inside a private `0700` directory, sets the mode there, and only then renames it into place, so the socket is never reachable with a wider mode at any path.
+
+Access control is the socket mode: the daemon does not authenticate its peer. Only ocserv's sec-mod, which runs as root, must reach it. ocserv's worker processes face the network and are assumed compromisable; a worker that could reach the socket could request verdicts directly and use up the replay-cache entry of any assertion it handles. Never give the account or group that ocserv's workers run as access to the socket or its directory.
+
+ocserv in turn checks that it is talking to the daemon. With `saml[user=<account>]`, it reads the peer's credentials (`SO_PEERCRED`) on every connection and refuses a socket served by any other account, root included. Without `user=`, it refuses a socket whose directory is writable by others.
+
+## Requests
+
+A request is one JSON object.
+
+| Field | Type | `start` | `validate` | `logout` |
+|-------|------|---------|------------|----------|
+| `v` | number | required, `1` | required, `1` | required, `1` |
+| `op` | string | `"start"` | `"validate"` | `"logout"` |
+| `relay_state` | string | required | not allowed | not allowed |
+| `saml_response` | string | not allowed | required | not allowed |
+| `in_response_to` | string | not allowed | optional | not allowed |
+| `logout_hint` | string | not allowed | not allowed | required |
+| `client_ip` | string | optional | optional | optional |
+
+Parsing is strict:
+
+- An unknown key, a duplicate key, a value of the wrong type, a missing `v` or `op`, invalid UTF-8, or anything after the object makes the request `malformed`.
+- A `v` other than `1`, an unknown `op`, a missing required field, or a field that belongs to another operation also makes it `malformed`.
+- A field whose value is `null` is treated as absent.
+
+`client_ip` is the address of the user's client. The daemon only logs it, after re-rendering it as a parsed IP address (`-` if it is not one); it never influences a verdict.
+
+## Replies
+
+A reply is one JSON object. Each operation has its own reply shape, so a reply cannot be mistaken for another operation's:
+
+| Operation | Keys |
+|-----------|------|
+| `start` | `v`, `ok`, `url`, `request_id`, `error` |
+| `validate` | `v`, `ok`, `username`, `error`; and, only when present, `group` and `logout_hint` |
+| `logout` | `v`, `ok`, `url`, `error` |
+
+- `v` is always `1`.
+- With `ok: true`, `error` is `null` and the result fields are strings.
+- With `ok: false`, `error` is a token from [Error tokens](#error-tokens) and the result fields are `null` (`group` and `logout_hint` are omitted).
+- Every string the daemon returns is printable ASCII and contains no character that JSON would escape.
+
+Which shape a refusal takes depends on how far the request was understood:
+
+- A request that is valid JSON of the right structure, with an `op` of `start` or `logout`, is answered in that operation's shape, whatever else is wrong with it (for example `"v": 2` or a missing field).
+- Everything else is answered in the `validate` shape with `"error": "malformed"`: a frame that is not JSON, that fails the strict parsing above, or that names an unknown `op`.
+
+A client must treat a reply that does not exactly match the expected shape as a refusal.
+
+## Operations
+
+### `start`
+
+Begins an SP-initiated login. The daemon builds an unsigned `AuthnRequest` and returns the URL for the HTTP-Redirect binding: the configured `idp_sso_url` with the DEFLATE-compressed, base64-encoded, percent-encoded request in `SAMLRequest` and the caller's `RelayState`. The request names the configured `sp_entity_id` as its issuer and `acs_url` as the assertion consumer, asks for the HTTP-POST binding, and carries `ForceAuthn="true"` when `force_authn` is set.
 
 ```json
-{ "v": 1, "op": "start", "relay_state": "<the caller's state>" }
-{ "v": 1, "op": "validate", "saml_response": "<base64 as received from the client>", "in_response_to": "<request_id from start>", "client_ip": "203.0.113.7" }
-{ "v": 1, "op": "seal_sso_token", "token": "<alphanumeric>", "client_key": "<base64url SPKI DER>" }
-{ "v": 1, "op": "logout", "logout_hint": "<logout_hint from validate>" }
+{"v": 1, "op": "start", "relay_state": "00013c9d5e1fa0b74c28e6d1f09a3b8c7e4d5a2f8e1c9b0d7a634f2e8c1b9d0a7f35"}
 ```
-
-`start` begins an SP-initiated login (see below). `relay_state` is 1–80 characters of `A–Z a–z 0–9 - _`: SAML bindings §3.4.3 caps RelayState at 80 bytes, and the alphabet needs no escaping anywhere the value travels.
-
-`saml_response` is the raw, untrusted, base64 `SAMLResponse` form field; ASCII whitespace in it is ignored, as identity providers may wrap it. `in_response_to` is the `request_id` that `start` returned for this login — anything not of that shape is `malformed` — and absent for an unsolicited one. `client_ip` is advisory, for logging/rate-limiting only — it MUST NOT affect the validation verdict.
-
-`logout` signs a session out at the IdP (see below). `logout_hint` is the value `validate` returned for the login; it comes back from the user's browser, so it is not trusted: anything `validate` could not have returned is `bad_hint`.
-
-`seal_sso_token` carries no authentication decision: the token has already been issued by ocserv to an already-authenticated session, and sealing only puts it in an envelope the browser cannot read. `client_key` is the client's ephemeral P-256 public key from its `X-AnyConnect-STRAP-DH-Pubkey` header, base64url (the shim carries it through a URL and a cookie, where standard base64's `+` does not survive form-decoding).
-
-## Response
 
 ```json
-{ "v": 1, "ok": true,  "username": "user@example.com", "error": null }
-{ "v": 1, "ok": false, "username": null, "error": "signature_invalid" }
+{"v": 1, "ok": true, "url": "https://idp.example.com/saml/sso?SAMLRequest=fZJdT4MwFIb%2FS...&RelayState=00013c9d5e1fa0b74c28e6d1f09a3b8c7e4d5a2f8e1c9b0d7a634f2e8c1b9d0a7f35", "request_id": "_1571f8b1f501bcb726a7dff13d59ab13371eb8f0", "error": null}
 ```
-
-- `ok: true` ⇒ and only ⇒ every check below passed. `username` is then non-empty and safe to use.
-- `username` MAY be accompanied by `group`, the entitlement the assertion carried, when the daemon is configured with `group_from`. It is absent when the account holds no entitled group — a successful authentication the gateway then declines to authorise.
-- `username` MAY also be accompanied by `logout_hint`, when the daemon is configured with `idp_slo_url` and the assertion names a session (a NameID and exactly one `AuthnStatement/@SessionIndex`). It is opaque to the caller: five base64url parts — the NameID, its `Format`, `NameQualifier` and `SPNameQualifier` (empty when absent), and the session index — joined by `.`, at most 1284 bytes, which the caller keeps until the user signs out and passes back to `logout`.
-- `error` is a short stable machine token, never a raw parser message and never attacker text. Allowed values: `malformed`, `too_large`, `status_not_success`, `signature_missing`, `signature_invalid`, `unsigned_assertion`, `audience_mismatch`, `destination_mismatch`, `expired`, `not_yet_valid`, `lifetime_too_long`, `replayed`, `subject_missing`, `request_mismatch`, `forbidden`, `internal`.
-- On **any** doubt the daemon returns `ok: false`. There is no third outcome.
-
-`start` answers in its own shape:
 
 ```json
-{ "v": 1, "ok": true,  "url": "https://idp.example.com/sso?SAMLRequest=…&RelayState=…", "request_id": "_3f…", "error": null }
-{ "v": 1, "ok": false, "url": null, "request_id": null, "error": "not_configured" }
+{"v": 1, "ok": false, "url": null, "request_id": null, "error": "not_configured"}
 ```
 
-- `url` is where the browser is sent: the configured `idp_sso_url` with a DEFLATE-compressed, base64, percent-encoded `AuthnRequest` and the caller's `RelayState`, per the HTTP-Redirect binding.
-- `request_id` is the request's ID: `_` and 40 hex digits. The caller keeps it and passes it as `in_response_to` when the assertion comes back.
-- `error` is one of `malformed`, `bad_relay_state`, `not_configured` (no `idp_sso_url`), `url_too_long` (the configuration builds a URL longer than the 4095 bytes ocserv takes; the daemon also refuses such a configuration at startup), `forbidden`, `internal`.
+- `relay_state`: 1 to 80 characters from `A–Z a–z 0–9 - _`. SAML bindings §3.4.3 limits RelayState to 80 bytes, and the alphabet needs no escaping wherever the value travels.
+- `url`: the login URL, at most 4095 bytes.
+- `request_id`: the ID of the `AuthnRequest`: `_` followed by 40 lowercase hex digits (160 random bits). The caller keeps it and passes it as `in_response_to` when the response arrives.
+- Errors: `malformed`, `not_configured` (no `idp_sso_url`), `bad_relay_state`, `url_too_long`, `internal`. The daemon refuses at startup a configuration that could produce a URL over 4095 bytes, so `url_too_long` is not expected in operation.
 
-`logout` answers in its own shape:
+### `validate`
+
+Verifies a `SAMLResponse` received at the assertion consumer service.
 
 ```json
-{ "v": 1, "ok": true,  "url": "https://idp.example.com/slo?SAMLRequest=…", "error": null }
-{ "v": 1, "ok": false, "url": null, "error": "bad_hint" }
+{"v": 1, "op": "validate", "saml_response": "PHNhbWxwOlJlc3BvbnNlIHhtbG5zOnNhbWxwPSJ1cm46b2FzaXM6...", "in_response_to": "_1571f8b1f501bcb726a7dff13d59ab13371eb8f0", "client_ip": "203.0.113.7"}
 ```
-
-- `url` is where the browser is sent: the configured `idp_slo_url` with a DEFLATE-compressed, base64, percent-encoded `LogoutRequest` naming the session, per the HTTP-Redirect binding.
-- `error` is one of `malformed`, `bad_hint`, `not_configured` (no `idp_slo_url`), `url_too_long` (refused at startup as for `start`), `forbidden`, `internal`.
-
-`seal_sso_token` answers in its own shape too, so a reply can never be read as another operation's. A request whose `op` can be read is answered in that operation's shape whatever is wrong with it; only one that is not JSON at all gets the `validate` shape:
 
 ```json
-{ "v": 1, "ok": true,  "blob": "<base64>", "error": null }
-{ "v": 1, "ok": false, "blob": null, "error": "bad_client_key" }
+{"v": 1, "ok": true, "username": "alice@example.com", "group": "vpn-staff", "logout_hint": "YWxpY2VAZXhhbXBsZS5jb20.dXJuOm9hc2lzOm5hbWVzOnRjOlNBTUw6Mi4wOm5hbWVpZC1mb3JtYXQ6cGVyc2lzdGVudA...YTFiMmMzZDQtZTVmNg", "error": null}
 ```
 
-- `blob` is the sealed token, base64, ready to be percent-encoded into the client's `/api/sso/` URL.
-- `error` is one of `malformed`, `bad_client_key`, `bad_token`, `internal`.
-- The token MUST be alphanumeric: the client's decoder discards anything else after a perfectly successful decrypt, so the daemon refuses it up front rather than producing a blob that cannot work.
+```json
+{"v": 1, "ok": false, "username": null, "error": "signature_invalid"}
+```
 
-### The seal construction
+- `saml_response`: the `SAMLResponse` form field exactly as received, base64. ASCII whitespace in it is ignored, and padding may be present or absent.
+- `in_response_to`: the `request_id` from `start`, for an SP-initiated login. It must have the shape `start` issues, or the request is `malformed`. Omit it for an unsolicited (IdP-initiated) response.
+- `username`: the user name, taken from the NameID or, with `username_from = "attribute:<Name>"`, from that attribute, which must have exactly one value. It is 1 to 63 characters from `A–Z a–z 0–9 . _ - @`, does not start with `.` or `-`, and does not contain `..`. An assertion whose user name does not meet these rules is refused with `subject_missing`.
+- `group`: present when `group_from` and `groups` are configured and the assertion's group attribute contains one of the configured `groups`. The value is the first entry of `groups`, in configuration order, that the attribute contains, so the IdP cannot introduce a group the configuration does not list. It follows the same character rules as `username`. When the account holds none of the configured groups, the login still succeeds without `group`; authorisation is then the caller's decision.
+- `logout_hint`: present when `idp_slo_url` is configured and the assertion carries a NameID and exactly one `AuthnStatement/@SessionIndex`. It is opaque to the caller, who keeps it and passes it to `logout` when the user signs out. It consists of five unpadded base64url parts joined by `.`: the NameID, its `Format`, `NameQualifier` and `SPNameQualifier` (each empty when absent), and the session index. Each part is at most 192 bytes before encoding, so the hint is at most 1284 characters. When a value is longer, or contains a control character, no hint is returned.
 
-Fixed by the client, not by us — Cisco Secure Client and openconnect both implement exactly this, and each step is pinned by interoperability tests rather than chosen:
+#### Solicited and unsolicited responses
 
-- ephemeral P-256 key, ECDH against `client_key`; the shared secret is the X coordinate, big-endian, 32 bytes (raw ECDH, no KDF inside it);
-- HKDF-SHA256 over that secret, **empty salt**, `info = "AC_ECIES"`, 32 bytes out;
-- AES-256-GCM, 12-byte IV, authentication tag **truncated to 12 bytes** — the client compares only 12 and rejects any other length;
-- a big-endian TLV envelope: the two bytes `0x0001`, then `(tag, len, value)` records for the ephemeral public key (`1`, SPKI DER), the AEAD tag (`2`), the ciphertext (`3`) and the IV (`4`).
+The caller chooses per request by passing or omitting `in_response_to`. Everything else is checked identically in both cases.
 
-## Mandatory security properties (non-negotiable)
+- **Solicited.** `Response/@InResponseTo` and the `InResponseTo` of every bearer `SubjectConfirmationData` addressed to `acs_url` must equal `in_response_to`. A missing attribute counts as a mismatch, so an unsolicited assertion captured elsewhere cannot complete a login the caller started. The confirmation is checked as well as the response because the response element is outside the signature when only the assertion is signed. A mismatch is `request_mismatch`.
+- **Unsolicited.** Neither element may carry `InResponseTo`: a response that names a request is answering someone else's (SAML 2.0 core §3.2.2), and is `malformed`.
 
-1. **Fail closed.** Any error, timeout, unparseable input, or unexpected state ⇒ `ok:false`. The C side treats a socket error, malformed reply, or `ok != true` as authentication failure.
-2. **Verify before read.** The signature MUST be verified against the configured IdP certificate before any assertion content is used. Enforce this *in the type system*: parsing yields an unverified type that exposes no subject/attributes; only verification produces the type that does. This is what makes XML signature wrapping unrepresentable rather than merely tested-for.
-3. **Signature must cover the data used.** The subject returned MUST come from the same element the verified signature covers.
-4. Enforce all of: `samlp:Status` == `Success`; `Audience` == our SP entityID; `Destination`/`Recipient` == our ACS URL; `NotBefore`/`NotOnOrAfter` with a bounded, configurable clock skew (default 60s); assertion is signed (reject unsigned, and reject "signed response, unsigned assertion" unless the response signature demonstrably covers the assertion).
-5. **Replay defence.** Cache assertion IDs until their `NotOnOrAfter`; a repeat ⇒ `replayed`. Cache is bounded — never grows without limit. The in-process cache is authoritative and fail-closed. A cluster-wide cache on MariaDB Galera may be configured alongside it (`[shared_replay]`), and is a **soft** requirement in both directions: it can only turn a locally-fresh assertion into a `replayed`, never admit one, and a cluster that cannot answer leaves the local verdict standing. Authentication never depends on the database being up.
-6. **XXE / entity expansion.** No DTD processing, no external entity resolution, no network access during parse. Bound recursion and total expanded size.
-7. **No secrets in logs.** Never log the assertion body, private keys, or cookies. Log the verdict, the error token, and the client IP.
-8. Daemon holds no privilege it does not need: non-root, no capabilities, read-only access to its config and the IdP cert.
+#### Checks
 
-## Configuration (daemon, TOML)
+`ok: true` is returned only if every check passes; any error, unexpected input or internal failure is a refusal.
+
+- The `samlp:Response` contains exactly one `saml:Assertion`. The XML must be UTF-8 and is held to a narrow subset: no DTD, no entity or numeric character references, no comments or processing instructions, and bounds on depth, node count, attributes and namespace declarations.
+- The status is `urn:oasis:names:tc:SAML:2.0:status:Success`.
+- The assertion is signed, or the response is signed and its signature covers the assertion. The signature is verified against the configured IdP certificates (`ds:KeyInfo` is ignored) before any content of the assertion is read, and everything returned comes from the signed octets.
+- `Response/@Destination`, if present, equals `acs_url`.
+- There is at least one bearer `SubjectConfirmationData` whose `Recipient` equals `acs_url`, and at least one of those has a `NotOnOrAfter` and is within its validity window.
+- `Conditions/@NotOnOrAfter` is present, and the `Conditions` window holds at the current time, allowing `clock_skew_secs` (default 60, at most 600) either way. `Conditions` contains no condition other than `AudienceRestriction`.
+- There is at least one `AudienceRestriction`, and every one lists `sp_entity_id`.
+- Neither `Conditions/@NotOnOrAfter` nor the bearer confirmation's `NotOnOrAfter` lies more than `max_assertion_lifetime_secs` (default 3600, 60–86400) in the future.
+- The assertion ID has not been accepted before (see [Replay protection](#replay-protection)).
+
+### `logout`
+
+Builds the URL that ends the session at the IdP. The daemon parses the hint, builds an unsigned `LogoutRequest` with `sp_entity_id` as its issuer naming the NameID (with its format and qualifiers) and the session index, and returns the configured `idp_slo_url` with the DEFLATE-compressed, base64-encoded, percent-encoded request in `SAMLRequest`, per the HTTP-Redirect binding.
+
+```json
+{"v": 1, "op": "logout", "logout_hint": "YWxpY2VAZXhhbXBsZS5jb20.dXJuOm9hc2lzOm5hbWVzOnRjOlNBTUw6Mi4wOm5hbWVpZC1mb3JtYXQ6cGVyc2lzdGVudA...YTFiMmMzZDQtZTVmNg"}
+```
+
+```json
+{"v": 1, "ok": true, "url": "https://idp.example.com/saml/slo?SAMLRequest=fZFBT8MwDIXv%2FIo...", "error": null}
+```
+
+```json
+{"v": 1, "ok": false, "url": null, "error": "bad_hint"}
+```
+
+- `logout_hint`: the hint `validate` returned. It comes back through the user's browser and is not trusted: anything `validate` could not have produced is `bad_hint`.
+- `url`: the sign-out URL, at most 4095 bytes.
+- Errors: `malformed`, `not_configured` (no `idp_slo_url`), `bad_hint`, `url_too_long`, `internal`. As with `start`, a configuration that could produce a URL over 4095 bytes is refused at startup.
+
+The IdP must accept unsigned `LogoutRequest`s from the service provider; SAML profiles §4.4.3.1 requires a signed request unless the binding authenticates it, so some IdPs have to be configured to allow it. Because the request is unsigned, anyone holding the hint can send it. If the IdP ends a session by its `SessionIndex` alone, the hint lets its holder sign that user out for as long as the session lasts, so the caller should keep it where only the user's browser has it. The daemon does not process the IdP's `LogoutResponse`.
+
+## Error tokens
+
+`error` is one of a fixed set of lowercase tokens. It never contains parser output or any text from the request.
+
+| Token | Operations | Meaning |
+|-------|------------|---------|
+| `malformed` | all | The request breaks this protocol (see [Requests](#requests)), or the `SAMLResponse` is not valid base64, not acceptable XML, or not a structurally valid response; also an unsolicited response that carries `InResponseTo`. |
+| `internal` | all | An internal failure, including a replay cache full of live entries. |
+| `bad_relay_state` | `start` | `relay_state` is empty, longer than 80 characters, or outside the alphabet. |
+| `not_configured` | `start`, `logout` | `idp_sso_url` (for `start`) or `idp_slo_url` (for `logout`) is not configured. |
+| `url_too_long` | `start`, `logout` | The resulting URL would exceed 4095 bytes. |
+| `bad_hint` | `logout` | The hint is not one `validate` could have returned. |
+| `too_large` | `validate` | `saml_response` exceeds 1 MiB, or decodes to more than 768 KiB. The 1 MiB frame limit is reached first, so a request over the socket cannot trigger this. |
+| `status_not_success` | `validate` | The response status is missing or not `Success`. |
+| `signature_missing` | `validate` | Neither the assertion nor the response is signed. |
+| `signature_invalid` | `validate` | The signature does not verify against the configured keys, or uses an unsupported algorithm, transform or reference. |
+| `unsigned_assertion` | `validate` | The response contains a signature other than the response's or the assertion's own, so the assertion cannot be shown to be covered. |
+| `audience_mismatch` | `validate` | There is no `AudienceRestriction`, or one does not list `sp_entity_id`. |
+| `destination_mismatch` | `validate` | `Response/@Destination` differs from `acs_url`, or no bearer confirmation has `Recipient` equal to `acs_url`. |
+| `expired` | `validate` | The `Conditions` window or every applicable bearer confirmation has expired. |
+| `not_yet_valid` | `validate` | The `Conditions` window or the bearer confirmation is not yet valid. |
+| `lifetime_too_long` | `validate` | The assertion claims a lifetime beyond `max_assertion_lifetime_secs`. |
+| `replayed` | `validate` | The assertion ID has already been accepted. |
+| `subject_missing` | `validate` | There is no subject or no bearer confirmation, or no usable user name (absent, multi-valued, or not within the user-name rules). |
+| `request_mismatch` | `validate` | A solicited response, or one of its bearer confirmations, does not answer the request named by `in_response_to`. |
+
+## Replay protection
+
+The daemon records the ID of every accepted assertion until the later of its `Conditions/@NotOnOrAfter` and its bearer confirmation's `NotOnOrAfter`, plus the clock skew. A repeated ID is `replayed`. An ID is recorded only once every other check has passed, so a refused response does not consume it.
+
+The in-process cache holds at most `replay_cache_capacity` entries (default 100000). Only expired entries are evicted; if the cache is full of live entries, the login is refused with `internal` rather than accepted unrecorded.
+
+Optionally, `[shared_replay]` adds a cache shared by several gateways in a MySQL-compatible database, which also covers a daemon restart. It can only turn an assertion that is fresh locally into `replayed`, never admit one. If the database is unreachable, slow or returns an error, the local verdict stands, so authentication never depends on it. Its connect and I/O timeouts add to the time `validate` takes, so keep them well within the client's timeout.
+
+## Logging
+
+The daemon writes one line per connection to standard error: the operation (for `start` and `logout`), the verdict, the error token, the re-rendered client address, and the time taken. A connection dropped before a complete request is logged with a fixed reason (`incomplete_length_prefix`, `oversized_frame` or `incomplete_frame`). The daemon never logs the assertion, the user name, the logout hint or the URLs.
+
+```
+verdict=ok error=- client_ip=203.0.113.7 elapsed_ms=4
+op=start verdict=ok error=- client_ip=- elapsed_ms=1
+verdict=drop reason=oversized_frame
+```
+
+## Client requirements
+
+A client builds requests and acts on replies, so it must:
+
+- Place only values that need no JSON escaping in a request: hold the `SAMLResponse` to the base64 alphabet, the RelayState to `A–Z a–z 0–9 - _`, the logout hint to the base64url alphabet and `.`, and the client address to an IP address.
+- Accept a reply only if it exactly matches the operation's shape: each key present at most once, every required key present, no unknown keys, `ok: true` with a `null` error, and nothing after the object. Anything else, a connection error, a timeout or a short read is a refusal.
+- Hold `username` and `group` to the user-name rules above before using them; they may select per-user and per-group configuration files and reach logs and scripts.
+- Bound each exchange with one deadline on a monotonic clock.
+- Make every request from the authenticating process only.
+
+## Use by ocserv
+
+ocserv enables the method with `auth = "saml[socket=/run/ocserv-samld/ocserv-samld.sock,user=ocserv-samld]"`; see ocserv's `doc/README-saml.md`. Its security module uses the operations as follows:
+
+1. When a client asks to log in, sec-mod creates a pending login, identified by a 68-hex-digit state that only that sec-mod can have issued, and sends `start` with that state as `relay_state`. It keeps the returned `request_id` with the pending login and sends the client to `url`.
+2. When the IdP posts the response to `/+CSCOE+/saml/sp/acs`, sec-mod takes the pending login named by the RelayState and sends `validate` with `in_response_to` set to the kept `request_id` and `client_ip` set to the client's address (`unknown` if it is not a bare numeric address). ocserv therefore only makes solicited logins; an IdP-initiated login has no pending login and is refused.
+3. On `ok: true`, the session gets `username` and, if present, `group`. `logout_hint` is given to the browser in a cookie sent only to the sign-out page.
+4. When the user signs out, sec-mod sends `logout` with the hint from the cookie and redirects the browser to `url`.
+
+ocserv additionally refuses a `start` reply whose `url` is not `https://` or contains `<`, `>`, `"`, `'` or a space, or whose `request_id` is not `_` and 40 lowercase hex digits; a `validate` reply whose `username`, `group` or `logout_hint` break the rules above; and a `logout` reply whose `url` fails the same URL check.
+
+## Configuration
+
+The daemon reads a TOML file (`/etc/ocserv-samld/config.toml` by default). An unknown key, a missing IdP key source, or a value outside its bounds stops the daemon at startup. The keys that affect the protocol:
 
 ```toml
-socket_path   = "/run/ocserv-samld/ocserv-samld.sock"   # must be inside the unit's RuntimeDirectory
-seal_socket_path = "/run/ocserv-samld/seal.sock"         # optional; only for a client whose worker seals
+socket_path   = "/run/ocserv-samld/ocserv-samld.sock"    # the default
 sp_entity_id  = "https://vpn.example.com/saml/sp/metadata"
 acs_url       = "https://vpn.example.com/+CSCOE+/saml/sp/acs"
-idp_metadata  = "/etc/ocserv-samld/idp-metadata.xml"   # or idp_cert
+idp_metadata  = "/etc/ocserv-samld/idp-metadata.xml"      # idp_metadata, idp_cert, or both
 idp_cert      = "/etc/ocserv-samld/idp-cert.pem"
-idp_sso_url   = "https://idp.example.com/realms/example/protocol/saml"   # only for `start`
-idp_slo_url   = "https://idp.example.com/realms/example/protocol/saml"   # only for `logout`
-force_authn   = false           # true: the IdP authenticates the user on every login
-username_from = "nameid"        # or "attribute:<Name>"
-clock_skew_secs = 60
+idp_sso_url   = "https://idp.example.com/saml/sso"        # enables start
+idp_slo_url   = "https://idp.example.com/saml/slo"        # enables logout and logout_hint
+force_authn   = false                                     # ForceAuthn in every AuthnRequest
+username_from = "nameid"                                  # or "attribute:<Name>"
+group_from    = "attribute:groups"                        # optional
+groups        = ["vpn-admins", "vpn-staff"]               # most specific first
+clock_skew_secs             = 60     # 0..600
+max_assertion_lifetime_secs = 3600   # 60..86400
+read_timeout_secs           = 5      # 1..300
+max_connections             = 64     # 1..1024
 ```
 
-## Unsolicited and SP-initiated logins — `InResponseTo`
-
-Both are supported, and the caller chooses per login by whether it passes `in_response_to`. Everything else either flow relies on for integrity is enforced the same way: signature, `Audience`, `Destination`/`Recipient`, validity window, and the replay cache.
-
-- **SP-initiated.** The caller asks `start` for the URL, sends the browser there, and passes the returned `request_id` as `in_response_to` when the assertion comes back. The daemon builds the `AuthnRequest` because building XML is what the split keeps out of C; it is unsigned, which the HTTP-Redirect binding allows. Both `Response/@InResponseTo` and the bearer `SubjectConfirmationData/@InResponseTo` MUST equal `in_response_to`, or the verdict is `request_mismatch` — including when they are absent, so an unsolicited assertion captured elsewhere cannot complete a login the caller started. The response attribute alone is not enough, because it lies outside the signature when only the assertion is signed.
-- **Unsolicited (IdP-initiated).** No `start`, no `in_response_to`. The daemon accepts an assertion with no `InResponseTo`, and — per SAML 2.0 core §3.2.2 — rejects one that carries any as `malformed`, since it is answering somebody else's request.
-
-## Signing out — `logout`
-
-With `idp_slo_url` configured, a login's `validate` reply carries a `logout_hint`, and `logout` turns it into the URL that ends the session at the IdP: an unsigned `LogoutRequest`, from our entity ID, naming the NameID (with its format and qualifiers) and the session index the assertion carried. The IdP must accept unsigned requests from us, as SAML profiles §4.4.3.1 requires a signed one unless the binding vouches for it (in Keycloak, the client's "Client signature required" is off). The caller sends the user's browser there when the user signs out, and the IdP ends the session. Nothing in the hint is trusted when it comes back, and the request built from it is one anybody holding the hint could send to the IdP. As the request is unsigned, an IdP that ends a session by its `SessionIndex` alone (Keycloak does, when the browser carries none of its cookies) makes the hint a capability to sign that user out for as long as the session lasts: the caller keeps it where only the user's browser has it. The IdP's `LogoutResponse` goes wherever the IdP is configured to send it; the daemon does not read it.
-
-`force_authn` is the other half of the same concern: it adds `ForceAuthn="true"` to every `AuthnRequest`, so the IdP authenticates the user on every login whatever session it already holds.
-
-## Clients
-
-What every client must do, since it builds the requests and believes the replies:
-
-- Place nothing in a request that could need escaping: hold every value to an alphabet without a quote, a backslash or a control character first — the `SAMLResponse` to base64, the RelayState to `[A-Za-z0-9_-]`, a client address to a bare numeric address (else `unknown`). The values come from the network or from an untrusted process.
-- Recognise a reply as exactly one documented shape: every key present once, no unknown key, no escapes or nesting, nothing trailing, `ok:true` with no error and `ok:false` with no result. Anything else is a refusal.
-- Hold the user name and the group to `[A-Za-z0-9._@-]`, with no leading `.` or `-` and no `..`: they select per-user and per-group configuration files, and reach logs and scripts.
-- Bound every exchange with one deadline on a monotonic clock, and treat a timeout, a refused connection or a short read as a refusal.
-- Keep `validate` and `start` in the authenticating process, on the main socket.
-
-The client is **ocserv** (`auth = "saml[socket=…]"`, `src/auth/saml.c`), which builds the SP-initiated login on its browser-login framework: sec-mod calls `start` when the client asks for the login URL and `validate` with `in_response_to` when the assertion is posted to `/+CSCOE+/saml/sp/acs`, and seals the token for an external browser itself. It uses the main socket only. `seal_sso_token` and the seal socket serve a client whose worker seals the token, as an earlier ocserv patch did; the unsolicited `validate` serves an IdP-initiated login.
+`idp_sso_url` and `idp_slo_url` must be plain `https://` URLs of at most 1024 characters, without whitespace, quotes, `\`, `<`, `>` or `#`. The full configuration reference, including `[shared_replay]`, is in [README.md](README.md).

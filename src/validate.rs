@@ -19,8 +19,8 @@ const MAX_B64_LEN: usize = 1024 * 1024;
 /// Ceiling on the decoded XML.
 const MAX_XML_LEN: usize = 768 * 1024;
 /// Ceiling on the returned username. ocserv's `MAX_USERNAME_SIZE` is 64
-/// including the NUL, and the shim refuses a name that would truncate -- so a
-/// longer one is not "rejected downstream", it makes the shim discard the whole
+/// including the NUL, and ocserv refuses a name that would truncate -- so a
+/// longer one is not "rejected downstream", it makes ocserv discard the whole
 /// reply and log an unparseable-reply error. Bound it here, where the diagnostic
 /// is accurate.
 const MAX_USERNAME_LEN: usize = 63;
@@ -32,7 +32,7 @@ const MAX_USERNAME_LEN: usize = 63;
 /// of `..` or `.ssh` is a traversal primitive rather than an identity.
 ///
 /// This daemon is the one place security decisions are made, so it must not
-/// return something the shim would have to reject -- a divergence here is a
+/// return something ocserv would have to reject -- a divergence here is a
 /// silent 401 whose cause is invisible from either side.
 fn name_is_safe(s: &str) -> bool {
     !s.is_empty()
@@ -319,9 +319,6 @@ impl Validator {
         }
     }
 
-    /// Pull the username out of the verified assertion and hold it to the same
-    /// allowlist the ocserv shim applies, so we never hand back something the
-    /// shim would have to reject.
     /// The entitlement group, or None. Never an error: a valid assertion from a
     /// user with no entitled group is a successful authentication that the
     /// gateway then declines to authorise, and conflating the two would report
@@ -338,13 +335,16 @@ impl Validator {
             .iter()
             .find(|allowed| values.iter().any(|v| v == *allowed))
             // Safe by construction -- the value returned is the *config* string,
-            // never the IdP's -- but the shim holds the group to the same
+            // never the IdP's -- but ocserv holds the group to the same
             // alphabet as the username, so a typo in `groups` would otherwise
             // fail every login of an entitled user with no usable diagnostic.
             .filter(|allowed| name_is_safe(allowed))
             .cloned()
     }
 
+    /// Pull the username out of the verified assertion and hold it to the same
+    /// allowlist ocserv applies, so we never hand back something ocserv would
+    /// have to reject.
     fn extract_username(&self, assertion: &saml::VerifiedAssertion) -> Result<String, Reject> {
         let raw = match &self.username_source {
             UsernameSource::NameId => assertion.name_id().map(str::to_owned),

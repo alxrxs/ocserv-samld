@@ -14,10 +14,8 @@ const ENGINE: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// Encode, standard alphabet with padding. Used for the sealed SSO token, which
-/// the shim percent-encodes into a URL and the client base64-decodes after
-/// url-decoding it -- so the standard alphabet is what the other side expects,
-/// not the URL-safe one.
+/// Encode, standard alphabet with padding: what the HTTP-Redirect binding
+/// carries, percent-encoded, in `SAMLRequest`.
 pub fn encode(input: &[u8]) -> String {
     ENGINE.encode(input)
 }

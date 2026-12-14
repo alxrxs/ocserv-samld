@@ -10,7 +10,7 @@ HOW TO RUN (on the host running the daemon; from this directory):
   # 1. generate the throwaway IdP and a matching daemon config
   ./run.py --emit-config
   # 2. start ocserv-samld against that config, then
-  ./run.py --socket /run/ocserv-samld.sock
+  ./run.py --socket /run/ocserv-samld/ocserv-samld.sock
 
 Python 3 with nothing but the standard library and the `openssl` binary — it is
 a test client, not a fleet component. See README.md.
@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import saml_fixtures as fx  # noqa: E402
 
-DEFAULT_SOCKET = "/run/ocserv-samld.sock"
+DEFAULT_SOCKET = "/run/ocserv-samld/ocserv-samld.sock"
 DEFAULT_WORKDIR = "/var/tmp/ocserv-samld-adversarial"
 SLOW_MS = 2000
 

@@ -16,7 +16,6 @@
 
 pub mod authn;
 mod b64;
-mod ecies;
 mod logout;
 pub mod config;
 pub mod error;

@@ -8,7 +8,7 @@
 //! overflow (the crate builds with `overflow-checks`), no unbounded allocation
 //! and no hang, whatever arrives.
 //!
-//! A panic on this path drops one connection and the shim reads that as an
+//! A panic on this path drops one connection and ocserv reads that as an
 //! authentication failure, so containment is real. It is still a bug, because
 //! the input that causes it is free for an unauthenticated peer to repeat.
 //!
