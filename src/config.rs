@@ -332,7 +332,28 @@ impl Config {
             s.check()?;
         }
         self.username_source()?;
+        self.group_attribute()?;
+        // ocserv holds the group to the username's alphabet; an entry outside
+        // it would fail every login of an entitled user without a diagnostic.
+        if let Some(bad) = self.groups.iter().find(|g| !crate::validate::name_is_safe(g)) {
+            return Err(ConfigError::Invalid(format!(
+                "groups: {bad:?} is not a name ocserv accepts"
+            )));
+        }
         Ok(())
+    }
+
+    /// The attribute `group_from` names, if it is set.
+    pub fn group_attribute(&self) -> Result<Option<&str>, ConfigError> {
+        let Some(from) = self.group_from.as_deref() else {
+            return Ok(None);
+        };
+        match from.strip_prefix("attribute:") {
+            Some(name) if !name.is_empty() => Ok(Some(name)),
+            _ => Err(ConfigError::Invalid(format!(
+                "group_from must be \"attribute:<Name>\", got {from:?}"
+            ))),
+        }
     }
 
     pub fn username_source(&self) -> Result<UsernameSource, ConfigError> {
@@ -513,6 +534,22 @@ mod tests {
             c.username_source().unwrap(),
             UsernameSource::Attribute("mail".to_owned())
         );
+    }
+
+    #[test]
+    fn rejects_a_bad_group_source_or_group_name() {
+        let mut c = minimal();
+        c.group_from = Some("groups".to_owned());
+        assert!(c.check().is_err(), "group_from needs the attribute: prefix");
+        c.group_from = Some("attribute:".to_owned());
+        assert!(c.check().is_err());
+        c.group_from = Some("attribute:groups".to_owned());
+        assert_eq!(c.group_attribute().unwrap(), Some("groups"));
+
+        c.groups = vec!["vpn-staff".to_owned(), "../etc".to_owned()];
+        assert!(c.check().is_err(), "every group must be a name ocserv accepts");
+        c.groups = vec!["vpn-staff".to_owned()];
+        assert!(c.check().is_ok());
     }
 
     #[test]

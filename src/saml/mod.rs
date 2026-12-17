@@ -79,8 +79,8 @@ const MAX_ID_LEN: usize = 256;
 pub struct Envelope {
     pub status: Option<String>,
     pub destination: Option<String>,
-    /// Present only if the response claims to answer an `AuthnRequest`. ocserv
-    /// never issues one, so any value here is unaccountable — see [`parse`].
+    /// Present only if the response claims to answer an `AuthnRequest`; the
+    /// validator checks it against the request `start` issued — see [`parse`].
     pub in_response_to: Option<String>,
 }
 

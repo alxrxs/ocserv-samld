@@ -34,7 +34,7 @@ const MAX_USERNAME_LEN: usize = 63;
 /// This daemon is the one place security decisions are made, so it must not
 /// return something ocserv would have to reject -- a divergence here is a
 /// silent 401 whose cause is invisible from either side.
-fn name_is_safe(s: &str) -> bool {
+pub(crate) fn name_is_safe(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_USERNAME_LEN
         && !s.starts_with('.')
@@ -328,17 +328,14 @@ impl Validator {
     /// happens to list first, so neither the IdP's ordering nor an extra group
     /// on the account can change which entitlement is applied.
     fn extract_group(&self, assertion: &saml::VerifiedAssertion) -> Option<String> {
-        let name = self.config.group_from.as_deref()?.strip_prefix("attribute:")?;
+        let name = self.config.group_attribute().ok().flatten()?;
         let values = assertion.attribute(name)?;
+        // The value returned is the configured string, never the IdP's, and
+        // Config::check holds every entry to the username's alphabet.
         self.config
             .groups
             .iter()
             .find(|allowed| values.iter().any(|v| v == *allowed))
-            // Safe by construction -- the value returned is the *config* string,
-            // never the IdP's -- but ocserv holds the group to the same
-            // alphabet as the username, so a typo in `groups` would otherwise
-            // fail every login of an entitled user with no usable diagnostic.
-            .filter(|allowed| name_is_safe(allowed))
             .cloned()
     }
 
