@@ -257,4 +257,4 @@ read_timeout_secs           = 5      # 1..300
 max_connections             = 64     # 1..1024
 ```
 
-`idp_sso_url` and `idp_slo_url` must be plain `https://` URLs of at most 1024 characters, without whitespace, quotes, `\`, `<`, `>` or `#`. The full configuration reference, including `[shared_replay]`, is in [README.md](README.md).
+`idp_sso_url` and `idp_slo_url` must be plain `https://` URLs of at most 1024 characters, without whitespace, quotes, `\`, `<`, `>` or `#`. The full configuration reference, including `[shared_replay]`, is in [docs/configuration.md](docs/configuration.md).
